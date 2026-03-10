@@ -1,0 +1,308 @@
+---
+title: "results_analysis"
+author: "Thomas Lieber"
+date: "2026-03-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+dir = "c:/Users/tlieber/downloads/Semantic priming study/final_scripts_v2/"
+
+knitr::opts_knit$set(root.dir = dir)
+```
+
+# library
+```{r, include=F}
+library(coxed)
+library(distWorkshop)
+library(fastmatrix)
+library(flexsurv)
+library(ggcorrplot)
+library(ggplot2)
+library(ggpubr)
+library(Matrix)
+library(matrixStats)
+library(metR)
+library(pammtools)
+library(plotrix)
+library(readxl)
+library(simsurv)
+library(survival)
+library(survminer)
+library(tidyverse)
+```
+
+
+# load summaries
+```{r}
+load("sum_lw.RData")
+load("sum_sw.RData")
+```
+
+
+# concurvity estimate df function
+```{r}
+curvity_estimate_df <- function(pamm_model){
+  conc = concurvity(pamm_model, full = F)
+  conc_melt = reshape2::melt(conc)
+  conc_melt$Var1 = as.character(conc_melt$Var1)
+  conc_melt$Var2 = as.character(conc_melt$Var2)
+  
+  conc_melt = conc_melt[which(conc_melt$Var1 != conc_melt$Var2 & conc_melt$L1 == "estimate"),]
+  return(conc_melt)
+}
+```
+
+# concurvity matrix
+```{r}
+load("concurvity_sw.RData")
+load("concurvity_lw.RData")
+
+var_names_paper = c(
+  #"target.RT",
+  "Target Length",
+  "Prime Length",
+  "Log Frequency Target",
+  "Log Frequency Prime",
+  "nLD Prime-Target",
+  # "Log nOLD20 Target",
+  # "Log OLD20 Prime",
+  
+  "Prime-Target Semantic Similarity",
+  # "SND",
+  "MBF Target"
+  # "MBF Prime",
+  # "Log OSC"
+)
+
+var_names_colinear = c(
+                       "target_length",
+                       "prime_length",
+                       "log_freq_t",
+                       "log_freq_p",
+                       # "log_old20_t",
+                       # "log_old20_p",
+                       "lev_dist_t_p",
+                       "pt_sem_sim",
+                       # "SND",
+                       "mean_bigram_freq_t"
+                       # "mean_bigram_freq_p",
+                       # "log_OSC"
+  )
+var_names_df = cbind(var_names_colinear, var_names_paper)
+
+conc_sw = c_sw$estimate[-1,]
+conc_lw = c_lw$estimate[-1,]
+
+conc_sw = round(conc_sw, 1)
+conc_lw = round(conc_lw, 1)
+
+conc_row_names = rownames(conc_sw)
+conc_col_names = colnames(conc_sw)
+
+for(i in 1:length(conc_row_names)){
+  # tend to time
+  conc_row_names[i] = gsub("tend", "Time", conc_row_names[i])
+  conc_col_names[i] = gsub("tend", "Time", conc_col_names[i])
+
+
+  # smooth to formal name
+  for(j in 1:nrow(var_names_df)){
+    conc_row_names[i] = gsub(var_names_df[j,1], var_names_df[j,2], conc_row_names[i])
+    conc_col_names[i] = gsub(var_names_df[j,1], var_names_df[j,2], conc_col_names[i])
+  }
+}
+
+colnames(conc_sw) = conc_col_names
+rownames(conc_sw) = conc_row_names
+
+colnames(conc_lw) = conc_col_names
+rownames(conc_lw) = conc_row_names
+
+
+ggcorrplot(conc_sw, hc.order = F, type = "full",
+           lab = TRUE, lab_size = 3) + ggtitle("SoA: 200ms") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.text.y = element_text(size = 8)
+  ) +
+  labs(x = NULL, y = NULL)   # 👈 removes "VAR1" and "VAR2" labels
+
+
+ggsave(filename = paste0("concurvity_matrix_short_words", ".jpeg"), width = 10, height = 8, dpi = 300)
+
+
+ggcorrplot(conc_lw, hc.order = F, type = "full",
+   lab = TRUE) + ggtitle("SoA: 1200ms") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.text.y = element_text(size = 8)
+  ) +
+  labs(x = NULL, y = NULL)   # 👈 removes "VAR1" and "VAR2" labelsme = paste0("Plots/concurvity_matrix_long_words", ".jpeg"), width = 10, height = 8, dpi = 300)
+ggsave(filename = paste0("concurvity_matrix_long_words", ".jpeg"), width = 10, height = 8, dpi = 300)
+
+```
+
+# IBS scores plot
+```{r}
+load('ibs_scores_final_av.RData')
+
+
+
+df_ibs = data.frame(
+  IBS_score = c(
+    ibs_lw[1,],
+    ibs_lw[2,],
+    ibs_sw[1,],
+    ibs_sw[2,]),
+  times = c(
+    times_lw[-length(times_lw)], 
+    times_lw[-length(times_lw)], 
+    times_sw[-length(times_sw)],
+    times_sw[-length(times_sw)]),
+  model = c(
+    rep("Ref. SoA: 1200 (ms)",  length(times_lw) - 1), 
+            rep("SoA: 1200 (ms)", length(times_lw) - 1),
+            rep("Ref. SoA 200 (ms)", length(times_sw) - 1),
+            rep("SoA: 200 (ms)", length(times_sw) - 1))
+)
+
+df_ibs$model = as.factor(df_ibs$model)
+
+df_chance = data.frame(
+  x_chance = c(min(df_ibs$times), max(df_ibs$times)),
+  y_chance = c(0.25, 0.25)
+)
+
+ggplot() +
+  geom_line(data = df_ibs, aes(times, IBS_score, group = model, color = model)) +
+  geom_point(data = df_ibs, aes(times, IBS_score, group = model, color = model)) +
+  geom_line(data = df_chance, aes(x_chance, y_chance), linetype = "longdash") +
+  ylim(c(0, 0.3)) +
+  xlim(c(min(df_ibs$times), max(df_ibs$times))) +
+  ylab("IBS") +
+  xlab("Time (ms)") +
+  ggtitle("Integrated Brier Score plot") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+ggsave("IBS_plot.jpeg")
+```
+
+# boot cv
+```{r}
+bootstrap_stat <- function(x, stat = mean, n_boot = 1000, quantile_values = NULL, ...) {
+  n <- length(x)
+  boot_stats <- replicate(n_boot, {
+    sample_x <- sample(x, n, replace = TRUE)
+    stat(sample_x, ...)
+  })
+  if(is.null(quantile_values)){
+    return(mean(boot_stats))
+  } else {
+    return(quantile(boot_stats, quantile_values))
+  }
+}
+
+
+bootstrap_mean <- function(x, n_boot = 1000, seed = 565) {
+  set.seed(seed)
+  n <- length(x)
+  boot_means <- replicate(n_boot, {
+    sample_x <- sample(x, n, replace = TRUE)
+    mean(sample_x, na.rm = TRUE)
+  })
+  return(boot_means)
+}
+# Bootstrap the mean
+boot_means <- bootstrap_stat(x, stat = mean, n_boot = 1000)
+
+quantile(boot_means, c(0.025, 0.975))   # 95% CI for mean
+```
+
+# IBS CV scores plot
+```{r}
+
+load('ibs_scores_final_av.RData')
+
+df_ibs_main = rbind()
+
+for(i in 1:5){
+  print(i)
+  load(paste0("ibs_scores_final_av_time_", i, ".RData"))
+  load(paste0("ibs_scores_final_av_", i, ".RData"))
+  times_lw = as.numeric(sub(".*time=([0-9\\.]+)\\).*", "\\1", colnames(ibs_lw)))
+  times_sw = as.numeric(sub(".*time=([0-9\\.]+)\\).*", "\\1", colnames(ibs_sw)))
+  
+  df_ibs = data.frame(
+    IBS_score = c(
+      ibs_lw_time[2,],
+      ibs_lw[2,],
+      ibs_sw_time[2,],
+      ibs_sw[2,]),
+    times = c(
+      times_lw, 
+      times_lw, 
+      times_sw,
+      times_sw),
+    model = c(
+      rep("Ref. SOA: 1200 (ms)",  length(times_lw)), 
+              rep("SOA: 1200 (ms)", length(times_lw)),
+              rep("Ref. SOA: 200 (ms)", length(times_sw) ),
+              rep("SOA: 200 (ms)", length(times_sw))),
+    fold = i
+  )
+  
+  df_ibs$model = as.factor(df_ibs$model)
+  df_ibs_main = rbind(df_ibs_main, df_ibs)
+}
+set.seed(565)
+average_cv = df_ibs_main %>%
+  group_by(times, model) %>%
+  summarise(
+    CV_mean_ibs = mean(bootstrap_mean(IBS_score)),
+    CV_upper = quantile(bootstrap_mean(IBS_score), 0.975),
+    CV_lower = quantile(bootstrap_mean(IBS_score), 0.025)
+  )
+
+df_chance = data.frame(
+  x_chance = c(min(df_ibs_main$times), max(df_ibs_main$times)),
+  y_chance = c(0.25, 0.25)
+)
+
+ggplot() +
+  geom_line(data = average_cv, aes(times, CV_mean_ibs, group = model, color = model)) +
+  geom_point(data = average_cv, aes(times, CV_mean_ibs, group = model, color = model, shape = model)) +
+  geom_line(data = df_chance, aes(x_chance, y_chance), linetype = "longdash") +
+  # geom_errorbar(data = average_cv,
+  #               aes(x = times, ymin = CV_lower, ymax = CV_upper, color = model),
+  #               width = 5) +   # width controls the "T" cap size
+  geom_ribbon(data = average_cv, 
+              aes(x = times, ymin = CV_lower, ymax = CV_upper, fill = model), 
+              alpha = 0.2) +  # transparent shading
+  ylim(c(0, 0.05)) +
+  xlim(c(min(average_cv$times), max(average_cv$times))) +
+  ylab("IBS") +
+  xlab("Mean Response Time (ms)") +
+  # ggtitle("Integrated Brier Score plot") +
+  theme_minimal(base_size = 10) +
+  theme(plot.title = element_text(hjust = 0.5))
+
+ggsave("IBS_plot_cv.jpeg", width = 1834, height = 1133, units = "px")
+```
+
+# load summaries
+```{r}
+setwd(dir)
+
+load("sum_sw_out.RData")
+load("sum_lw_out.RData")
+
+load("sum_lw_av_final_pca.RData")
+load("sum_sw_av_final_pca.RData")
+
+```
+

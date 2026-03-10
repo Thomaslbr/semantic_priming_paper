@@ -1,0 +1,1327 @@
+---
+title: "SPP_data_prep_and_exploration"
+author: "Thomas Lieber"
+date: "2025-10-07"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+# dir = "c:/Users/tlieber/downloads/Semantic priming study/final_scripts_v2/"
+dir = working_directory
+
+knitr::opts_knit$set(root.dir = dir)
+```
+
+# library
+```{r, include=F}
+library(coxed)
+library(distWorkshop)
+library(fastmatrix)
+library(flexsurv)
+library(ggcorrplot)
+library(ggplot2)
+library(ggpubr)
+library(Matrix)
+library(matrixStats)
+library(metR)
+library(pammtools)
+library(plotrix)
+library(readxl)
+library(simsurv)
+library(survival)
+library(survminer)
+library(tidyverse)
+```
+
+# load data
+```{r}
+# load data
+dat_raw <- read_excel(paste0(dir, "all ldt subs_all trials3.xlsx"))
+
+# set as data.frame()
+dat_raw = as.data.frame(dat_raw)
+
+# change the variable lexicality from 1/2 to word/nonword
+dat_raw$lexicality[which(dat_raw$lexicality == 1)] = "word"
+dat_raw$lexicality[which(dat_raw$lexicality == 2)] = "nonword"
+
+# find unique primes and targets
+primes = tolower(sort(unique(dat_raw$prime)))
+targets = tolower(sort(unique(dat_raw$target)))
+
+# save targets and primes
+# write.table(c(sort(targets), sort(primes)), file = "unique_words_SP.txt", col.names = F, row.names = F, quote = F)
+
+# load target and prime words
+p_t_words = read.table("unique_words_SP.txt")$V1
+
+# create target and prime vectors
+targets = p_t_words[1:length(targets)]
+primes = p_t_words[(length(targets)+1):length(p_t_words)]
+```
+# missing data 
+```{r}
+# set "#NULL!" to NA, 
+for(j in 1:ncol(dat_raw)){
+  dat_raw[which(dat_raw[,j] == "#NULL!"),j] = NA
+}
+
+colSums(is.na(dat_raw))
+```
+
+# remove 0 RT values and NA values from target.RT
+```{r}
+dat_raw = dat_raw[which(dat_raw$target.RT > 0),]
+``` 
+
+# clean data
+```{r}
+# set character vectors to numeric
+col_names = colnames(dat_raw) # get column names
+correct_char_names = c("ExperimentName", "prime", "target", "type", "rel", "pre_rel", "lexicality")
+ind_correct_char = which(!(col_names %in% correct_char_names)) # select correctly set character vector columns.
+for(i in ind_correct_char){
+  dat_raw[,i] = as.numeric(dat_raw[,i])
+}
+
+# set prime and target to lower-case letters
+for(i in correct_char_names){
+  dat_raw[,i] = tolower(dat_raw[,i])
+}
+
+# remove "'" symbols from the target and prime words
+dat_raw$target = ifelse(grepl("'", dat_raw$target),
+                        gsub("'", "", dat_raw$target),
+                        dat_raw$target)
+
+dat_raw$prime = ifelse(grepl("'", dat_raw$prime),
+                        gsub("'", "", dat_raw$prime),
+                        dat_raw$prime)
+
+# create data.frame() of the cleaned data called dat
+dat = dat_raw
+```
+
+
+# create data per pair
+```{r}
+dat_pp = dat %>%
+  group_by(target, prime, rel, type, isi) %>%
+  dplyr::summarize(
+    mean_rt = mean(target.RT),
+    n = length(target.RT)
+  )
+```
+
+# create word length variable
+```{r}
+dat_pp$target_length = nchar(dat_pp$target)
+dat_pp$prime_length = nchar(dat_pp$prime)
+```
+
+# Create bigrams_open function which creates bigram which inputs a list of words and outputs a list() where every indice i is the open bigram word i
+```{r}
+bigrams_open <- function(word_list){
+  # Split the word into individual characters
+  split_words <- str_split(paste0("#", word_list, "#"), "")
+  #n_words <- nchar(words)
+  
+  bigram_list = lapply(
+    split_words,
+    FUN = function(x){
+      #bigrams <- c()
+      n = length(x)
+        # Generate all bigram combinations
+      bigrams <- c()
+      for (i in 1:(length(x) - 1)) {
+        for (j in (i + 1):length(x)) {
+          if(i == (j-1)){
+            bigram <- paste0(x[i], x[j]) 
+          } else {
+            bigram <- paste0(x[i], "_", x[j])
+          }
+         
+          bigrams <- c(bigrams, bigram)
+        }
+      }
+      
+    return(bigrams[which(bigrams != "##" & bigrams != "#_#")])
+        }
+    )
+  return(bigram_list)
+}
+```
+
+# Mean bigram frequency from the SUBTLEX US database
+```{r}
+# open the subtlex database
+subtlex_US = openxlsx::read.xlsx("SUBTLEX_US.xlsx")
+# subtlex_US$Word = tolower(subtlex_US)
+
+bigrams_paste <- function(word_list){
+  # create open bigrams for word list
+  bigrams = bigrams_open(word_list)
+  
+  # paste the bigrams together 
+  bigrams_paste = lapply(bigrams,
+                               FUN = function(x){
+                                 paste0(x, collapse = "-")
+                               })
+  # create vector instead of a list of the pasted bigrams
+  return(unlist(bigrams_paste))
+}
+
+create_bigrams_per_row <- function(dat, col_name){
+
+  # create bigrams of word_list and add to dat
+  dat$bigrams_pasted = bigrams_paste(dat[,col_name])
+  
+  # create seperate rows for each bigrams
+  dat_bigrams_per_row = dat %>%
+    separate_rows(bigrams_pasted, sep = "-")
+  
+  return(dat_bigrams_per_row)
+}
+
+# Create data were the seperate rows are the bigrams
+subtlex_us_sep_rows = create_bigrams_per_row(subtlex_US, "Word")
+
+# set bigrams to lowercase
+subtlex_us_sep_rows$bigrams_pasted = tolower(subtlex_us_sep_rows$bigrams_pasted)
+
+# group by bigram, sum the freq to get the frequency per bigram
+bigram_freq_subtlex = subtlex_us_sep_rows %>%
+  group_by(bigrams_pasted) %>%
+  dplyr::summarize(freq = sum(FREQcount))
+
+# create data.frame for the words in the data.set
+bigrams_spp_words = data.frame(
+  words = p_t_words
+)
+
+# create data.frame where each row is a bigram per word of the SPP
+bigrams_spp_words_bigrams_per_row = create_bigrams_per_row(bigrams_spp_words, "words")
+
+# join the SPP bigram data.frame with the SUBTLEX_US frequencies per bigram
+bigrams_spp_words_df_join = left_join(
+  bigram_freq_subtlex,
+  bigrams_spp_words_bigrams_per_row,
+  by = "bigrams_pasted"
+)
+# Mean bigram frequency per word
+mean_bigram_df_spp_words <- bigrams_spp_words_df_join %>%
+  group_by(words) %>%
+  summarise(mean_bigram_freq = mean(freq), .groups = "drop")
+
+# Join once for target and once for prime (via renaming), in a single pipeline
+dat_pp <- dat_pp %>%
+  left_join(
+    mean_bigram_df_spp_words %>%
+      transmute(target = words, mean_bigram_freq_t = mean_bigram_freq),
+    by = "target"
+  )
+
+```
+
+# frequency
+```{r}
+one_plus_smoothing <- function(var, alpha = 1, freq = T){
+  # function to apply one plus smoothing
+  size = length(var)
+  var[is.na(var)] = 0
+  total_count = sum(var)
+  probs = (var + alpha) / (total_count + alpha * size)
+  if(freq == T){
+    probs * (size + total_count)
+  } else {
+    probs
+  }
+  
+}
+
+freq_df = subtlex_US[,c("Word", "FREQcount")]
+colnames(freq_df) = c("word", "freq")
+
+
+dat_pp <- dat_pp %>%
+  # join target freq
+  left_join(freq_df %>% transmute(target = word, target_freq = freq), by = "target") %>%
+  # join prime freq
+  left_join(freq_df %>% transmute(prime  = word, prime_freq  = freq), by = "prime") %>%
+  # smooth + log (keeping NAs as 0 before smoothing)
+  mutate(
+    target_freq = one_plus_smoothing(target_freq),
+    prime_freq  = one_plus_smoothing(prime_freq),
+    log_freq_t  = log10(target_freq),
+    log_freq_p  = log10(prime_freq)
+  )
+```
+
+# OLD20
+```{r}
+# frequent_words = freq_df$word[order(freq_df$freq, decreasing = T)][1:30000]
+# write.table(frequent_words, file = "frequent_words.txt", col.names = F, row.names = F, quote = F)
+frequent_words = read.table('frequent_words.txt')$V1
+
+old20 <- function(word, word_list = NA, relative = T){
+  lev_distances = stringdist::stringdist(word, word_list, method = "lv") # calculate levenshtein distance between word and word_list.
+  
+  if(0 %in% lev_distances){
+    lev_distances = lev_distances[which(lev_distances != 0)] # remove distances equal to zero.
+    word_list = word_list[which(lev_distances != 0)]
+  }
+  
+  lev_20_distances = kit::topn( # select 20 lowest levenshtein distance words
+    lev_distances, n = 20, index = F, decreasing = F)
+  
+  if(relative == T){
+    lev_20_distance_ind = kit::topn( # select 20 lowest levenshtein distance words
+      lev_distances, n = 20, index = T, decreasing = F)
+    word_lengths = cbind(
+      rep(word, 20),
+      word_list[lev_20_distance_ind]
+    )
+    word_lengths = nchar(word_lengths)
+    max_lev_distances = apply(word_lengths, 1, max) # calculate the max dist per levenshtein distance
+    lev_20_distances = lev_20_distances / max_lev_distances # divide levenshtein distance with the max distance
+  }
+  
+  mean_lev_distance = mean(lev_20_distances) # calculate average levenshtein distances of the 20 most similar words
+  return(mean_lev_distance)
+}
+
+
+old20_wrapper <- function(words, word_list, relative = T){
+  # wrapper applies old20 on words and runs once on every unique value of words
+  uniq_words = unique(words)
+  old20_values = sapply(X = uniq_words, FUN = function(x){
+    old20(x, word_list = word_list, relative = relative)
+  })
+  old20_values[match(words, uniq_words)]
+}
+
+dat_pp$old20_t = old20_wrapper(dat_pp$target, frequent_words)
+dat_pp$old20_p = old20_wrapper(dat_pp$prime, frequent_words)
+
+```
+
+# levenshtein distance prime-target
+```{r}
+dat_pp$lev_dist_t_p = NA
+for(i in 1:nrow(dat_pp)){
+  dat_pp$lev_dist_t_p[i] = stringdist::stringdist(dat_pp$target[i], dat_pp$prime[i], method = "lv") / max(dat_pp$prime_length[i], dat_pp$target_length[i])
+}
+```
+
+# create semantic similarity prime-target
+```{r}
+semantic_matrix = read.csv("semantic_vectors_pt.csv",
+           sep = ",",
+           header = F)
+
+semantic_matrix = as.matrix(semantic_matrix)
+
+sparse_sem_matrix = Matrix(semantic_matrix, sparse = TRUE)
+
+cos_sim_pairs <- function(sparse_a, sparse_b) {
+
+  # Calculate the Euclidean norm of the vector
+  vector_norm_a <- sqrt(sum(sparse_a^2))
+  
+  # Calculate the Euclidean norms of the matrix rows
+  vector_norm_b <- sqrt(sum(sparse_b^2))
+  
+  # Calculate the dot products between the vector and all matrix rows
+  dot_products <- sparse_a %*% sparse_b
+  
+  # Calculate the cosine similarity
+  cos_similarities <- dot_products / (vector_norm_a * vector_norm_b)
+  
+  return(cos_similarities)
+}
+
+pairs = distinct(dat_pp[,c("target", "prime")])
+pairs$pt_sem_sim = NA # prime-target semantic similarity column
+
+# loop through all pairs of prime-targets 
+for(i in 1:nrow(pairs)){
+  # index which target and prime words correspond to the indice of p_t_words
+  ind_target = which(p_t_words == pairs$target[i])
+  ind_prime = which(p_t_words == pairs$prime[i])
+  if(length(ind_prime) > 1){
+    ind_prime = ind_prime[2]
+  }
+  if(length(ind_target) > 1){
+    ind_target = ind_target[1]
+  }
+  pairs$pt_sem_sim[i] = cos_sim_pairs(semantic_matrix[ind_target,],                semantic_matrix[ind_prime,])
+}
+
+dat_pp = left_join(dat_pp, pairs, by = c("target", "prime"))
+```
+
+# Load subtlex semantic vectors
+```{r}
+subt_semantic_matrix = read.csv("subtlex_semantic_vectors.csv",
+           sep = ",",
+           header = F)
+
+s_semantic_matrix = as.matrix(subt_semantic_matrix)
+s_sparse_sem_mat = Matrix(s_semantic_matrix, sparse = TRUE)
+```
+
+# cosine similarity
+```{r}
+cos_similarity <- function(sparse_vector, sparse_matrix) {
+
+  # Calculate the Euclidean norm of the vector
+  vector_norm <- sqrt(sum(sparse_vector^2))
+  
+  # Calculate the Euclidean norms of the matrix rows
+  matrix_norms <- sqrt(rowSums(sparse_matrix^2))
+  
+  # Calculate the dot products between the vector and all matrix rows
+  dot_products <- sparse_matrix %*% sparse_vector
+  
+  # Calculate the cosine similarity
+  cos_similarities <- dot_products / (vector_norm * matrix_norms)
+  
+  return(cos_similarities)
+}
+```
+
+
+```{r}
+unique_targets = unique(dat_pp$target)
+
+snd <- function(word, k = 5){
+  # input word, and return SND 
+  cos_sims = cos_similarity(sparse_sem_matrix[which(p_t_words == word)[1],],
+               s_sparse_sem_mat[which(frequent_words != word),])
+
+  top_snd = kit::topn(
+        cos_sims[,1], n = k, index = F, decreasing = T
+        )
+
+
+  mean(top_snd)
+}
+
+# apply SND to each unique word and then add to the dat_pp data.frame()
+snd_values = sapply(unique_targets, snd) # this takes a while
+dat_pp$SND = snd_values[match(dat_pp$target, unique_targets)]
+```
+
+
+# SND for k_values = c(5, 10, 20, 30, 40) to check which is the best fit
+```{r}
+# sem_mat = sparse_sem_matrix
+# sem_mat_w = s_sparse_sem_mat
+# 
+# words_ind = which(targets %in% frequent_words)
+# non_words_ind = which(!(targets %in% frequent_words))
+# 
+# sem_mat_w = Matrix(sem_mat_w, sparse = TRUE)
+# sem_mat_targets = sem_mat[1:length(targets),]
+# 
+# SND_function <- function(word, k = 5){
+#   
+#   cos_sims = cos_similarity(sem_mat_targets[which(targets == word),],
+#                sem_mat_w)
+# 
+#   top_snd = kit::topn(
+#         cos_sims[,1], n = k+1, index = F, decreasing = T
+#         )
+#   return(top_snd)
+# }
+# 
+# n_words = length(targets)
+# SND_values = numeric(n_words)
+# 
+# t1 = Sys.time()
+# seq_i = ceiling(1:100 * (n_words/100))
+# k = 5
+# k_values = c(5, 10, 20, 30, 40)
+# 
+# SND_matrix = matrix(NA, n_words, length(k_values))
+# 
+# for(j in 1:length(k_values)){
+#   k_value = k_values[j]
+#   for(i in 1:n_words){
+#     
+#     if(i %in% seq_i){
+#       print(paste0(round(i/n_words*100,1), "%"))
+#       print(Sys.time()-t1)
+#   
+#     }
+#     if(i %in% words_ind){
+#       SND_value = mean(
+#         SND_function(targets[i], k_value)[-1]
+#       )
+#     }
+#     # print("nee")
+#     if(i %in% non_words_ind){
+#       SND_value = mean(
+#         SND_function(targets[i], k_value)[-(k+1)]
+#       )
+#     }
+#     if(is.na(SND_value)){
+#       print("NA found!")
+#       break
+#     }
+#     SND_matrix[i,j] = SND_value
+#   }
+# 
+# }
+# colnames(SND_matrix) = paste0("SND_", k_values)
+# SND_matrix_k = cbind(targets, SND_matrix)
+# saveRDS(SND_matrix_k, "SND_matrix_k.RData")
+```
+
+# OSC
+```{r}
+OSC_cosine_sim <- function(matrix){
+  # Convert the matrix to a sparse matrix
+  #sparse_matrix <- Matrix(matrix, sparse = TRUE)
+
+  # Calculate the Euclidean norms of the matrix rows
+  matrix_norms <- sqrt(rowSums(matrix^2))
+  
+  #matrix_norms2 <- sqrt(rowSums(t(sparse_matrix)^2))
+  
+  # Calculate the dot products between the vector and all matrix rows
+  dot_products <- matrix %*% t(matrix)
+  
+  # Calculate the cosine similarity
+  cos_similarities <- dot_products / (matrix_norms %*% t(matrix_norms))
+  
+  mean_cos_sim_osc = mean(cos_similarities[upper.tri(cos_similarities)]) # calculate the average cosine
+  return(mean_cos_sim_osc)
+}
+
+
+OSC_levenshtein <- function(word, words = frequent_words, k = 5){
+  
+  lev_distances = stringdist::stringdist(word, words, method = "lv")
+  topk_ind = kit::topn(lev_distances, n = k, index = T, decreasing = F)
+
+  lev_distances_k = which(lev_distances <= lev_distances[topk_ind[k]] & lev_distances > 0)
+  osc_cos = OSC_cosine_sim(s_sparse_sem_mat[lev_distances_k,])
+  
+  #av_osc_cos = mean(osc_cos[upper.tri(osc_cos)])
+  return(osc_cos)
+
+}
+
+# apply OSC to each unique word and then add to the dat_pp data.frame()
+OSC_values = sapply(unique_targets, OSC_levenshtein) # this takes a while
+dat_pp$OSC = OSC_values[match(dat_pp$target, unique_targets)]
+```
+
+# data preperation
+```{r}
+dat$target = gsub("'", "", dat$target)
+dat$prime = gsub("'", "", dat$prime)
+
+dat3 = left_join(
+  dat,
+  dat_pp,
+  by = c("target", "prime", "isi", "rel", "type")
+)
+
+
+dat3$lexicality = as.factor(dat3$lexicality)
+dat3$target = as.factor(dat3$target)
+dat3$prime = as.factor(dat3$prime)
+dat3$Subject = as.factor(dat3$Subject)
+dat3$status = 1
+```
+
+# PAMM preperation
+```{r}
+df_short_word = dat3[which(dat3$isi == 50 & dat3$lexicality == "word"),]
+df_long_word = dat3[which(dat3$isi == 1050 & dat3$lexicality == "word"),]
+```
+
+# df raw
+```{r}
+save(df_short_word, file = "df_short_word_raw.RData")
+save(df_long_word, file = "df_long_word_raw.RData")
+```
+
+# load df raw
+```{r}
+load(file = "df_short_word_raw.RData")
+load(file = "df_long_word_raw.RData")
+```
+
+# histograms 
+```{r}
+# var_names_colinear
+var_names_colinear = c(
+  #"target.RT",
+                       "target_length",
+                       "prime_length",
+                       "log_freq_t",
+                       "log_freq_p",
+                       "old20_t",
+                       "lev_dist_t_p",
+                       "pt_sem_sim",
+                       "SND",
+                       "mean_bigram_freq_t",
+                       "OSC"
+  )
+
+for(i in c(var_names_colinear)){
+  print(hist(df_short_word[,i], main = i))
+}
+
+
+hist(log(df_short_word$lev_dist_t_p))
+```
+
+# remove outliers per dataset
+```{r}
+return_outliers_SD <- function(dat, var,  threshold = 3) {
+  x = dat[,var]
+  mean_val <- mean(x, na.rm = TRUE)
+  sd_val <- sd(x, na.rm = TRUE)
+  # Define the lower and upper bounds
+  lower_bound <- mean_val - threshold * sd_val
+  upper_bound <- mean_val + threshold * sd_val
+  # Filter values within the bounds
+  ind_outlier = which(!(x >= lower_bound & x <= upper_bound))
+  return(ind_outlier)
+}
+
+var_names_colinear = c(
+                       "target_length",
+                       "prime_length",
+                       "log_freq_t",
+                       "log_freq_p",
+                       # "log_old20_t",
+                       # "log_old20_p",
+                       "lev_dist_t_p",
+                       "pt_sem_sim",
+                       # "SND",
+                       "mean_bigram_freq_t"
+                       # "mean_bigram_freq_p",
+                       # "log_OSC"
+  )
+
+get_outlier_ind <- function(dat, show_info = F, lex = "word"){
+  ind_outlier = c()
+  if(lex == "pseudoword"){
+    var_names_colinear = var_names_colinear[which(!(var_names_colinear %in% "log_freq_t"))]
+  }
+  for(i in var_names_colinear){
+    ind_outlier_var = return_outliers_SD(dat, i)
+    if(show_info == T){
+          print(paste0(i, " has ", length(ind_outlier_var), " outliers, which is  ", round(length(ind_outlier_var) / nrow(dat) * 100, 1), "% of the data."))
+
+    }
+  
+    
+    ind_outlier = c(ind_outlier, ind_outlier_var)
+  }
+  
+  ind_outlier_unique = unique(ind_outlier)
+  if(show_info == T){
+    print(paste0("total lost = ", round(length(ind_outlier_unique) / nrow(dat) * 100,2), "%"))
+  }
+  
+  return(ind_outlier_unique)
+}
+
+ind_outlier_df_short_word = get_outlier_ind(df_short_word)
+# ind_outlier_df_short_pseudoword = get_outlier_ind(df_short_pseudoword, lex = "pseudoword")
+ind_outlier_df_long_word = get_outlier_ind(df_long_word)
+# ind_outlier_df_long_pseudoword = get_outlier_ind(df_long_pseudoword, lex = "pseudoword")
+
+
+df_short_word_out = df_short_word[-ind_outlier_df_short_word,]
+# df_short_pseudoword_out = df_short_pseudoword[-ind_outlier_df_short_pseudoword,]
+df_long_word_out = df_long_word[-ind_outlier_df_long_word,]
+# df_long_pseudoword_out = df_long_pseudoword[-ind_outlier_df_long_pseudoword,]
+```
+
+# data setup minimum rt function
+```{r}
+dat_setup_minimum_rt <- function(dat, rt, acc){
+  # setup colnames
+  colnames(dat)[which(colnames(dat) == rt)] = "rt"
+  colnames(dat)[which(colnames(dat) == acc)] = "acc"
+  # group data per response time and sum accuracy, amount of observations n and mean accuracy
+  accuracy_df = dat %>%
+  group_by(rt) %>%
+  dplyr::summarize(
+    sum_accuracy = sum(acc),
+    n = length(acc),
+    mean_accuracy = mean(acc)
+  )
+  
+  accuracy_df = accuracy_df[order(accuracy_df$rt),] # order dataset
+  accuracy_df$cumsum_n = cumsum(accuracy_df$n) # cumulative observations per time point
+  accuracy_df$cumsum_accuracy = cumsum(accuracy_df$sum_accuracy) # cumulative accuracy per time point
+  accuracy_df$cum_mean_accuracy = accuracy_df$cumsum_accuracy / accuracy_df$cumsum_n # calculate the mean cumulative accuracy per time point
+  # setup confidence intervals variables
+  accuracy_df$CI_lower = NA 
+  accuracy_df$CI_upper= NA
+  return(accuracy_df)
+}
+```
+
+# calculate the CI per time point
+```{r}
+minimum_rt_ci <- function(accuracy_df, show_progress = show_progress, CI){
+  n = nrow(accuracy_df)
+
+  seq_i = ceiling(1:100 *( (n-1) / 100))
+  
+  for(i in 1:(n-1)){
+    if(i %in% seq_i & show_progress == T){
+      print(
+        paste0(
+          round(
+            i / (n-1) * 100
+          ), "%"
+        )
+      )
+    }
+
+    #binom_results = binom.test(accuracy_df$sum_accuracy[i], accuracy_df$n[i])
+    binom_results = binom.test(accuracy_df$cumsum_accuracy[i], accuracy_df$cumsum_n[i], CI)
+    accuracy_df$CI_lower[i] = binom_results$conf.int[1]
+    accuracy_df$CI_upper[i] = binom_results$conf.int[2]
+  
+  }
+  
+  return(accuracy_df)
+}
+```
+
+# consecutive rt per time point
+```{r}
+consecutive_rt <- function(accuracy_df, prob_upper, prob_lower, minimum_consecutive){
+
+  # set CI_lower to * if the CI does not include prob_lower and prob_upper
+  accuracy_df$conf_50 = ifelse(
+    accuracy_df$CI_lower > prob_lower & accuracy_df$CI_upper < prob_upper,
+    "*",
+    "-"
+  )
+  # If not * then set to "-'
+  accuracy_df$conf_50[which(is.na(accuracy_df$conf_50))] = "-"
+  
+  # count consecutive values and setup in dataframe
+  count_consecutive = rle(accuracy_df$conf_50) 
+  count_consecutive_df = data.frame(
+    counts = count_consecutive$lengths,
+    value = count_consecutive$values
+  )
+  
+  ind_minimum_sign = which(count_consecutive_df$value == "*" & count_consecutive_df$counts >= minimum_consecutive) # choose the first index where the value "*" occurs >= minimum_consecutive times
+  #minimum_rt = sum(test$lengths[1:(which(test$values == 1 & test$lengths >= 5)-1)])
+  minimum_rt_ind = sum(count_consecutive_df$counts[1:(ind_minimum_sign - 1)]) + 1
+  minimum_rt = accuracy_df$rt[minimum_rt_ind]
+  # minimum_rt = suppressWarnings({sum(count_consecutive_df$counts[1:(ind_minimum_sign-1)]) + 1}) # find the minimum rt where the CI does not include prob_upper and prob_lower
+  return(list(accuracy_df, minimum_rt))
+}
+```
+
+
+# minimum above chance rt function v2 
+```{r}
+minimum_above_chance_rt <- function(dat, rt, acc, prob_upper = NA, prob_lower = NA, minimum_consecutive = 10, show_progress = T, return_accuracy_df = F, max_rt = NULL, CI = .95){
+  if(is.na(prob_upper) & is.na(prob_lower)){
+    stop("prob_upper and prob_lower are both empty")
+  }
+  if(is.na(prob_upper) & !is.na(prob_lower)){
+    prob_upper = 1
+  }
+  if(!is.na(prob_upper) & is.na(prob_lower)){
+    prob_upper = 0
+  }
+
+  accuracy_df_1 = dat_setup_minimum_rt(dat = dat, rt = rt, acc = acc) # setup data
+  if(!is.null(max_rt)){
+    accuracy_df_1 = accuracy_df_1[which(accuracy_df_1$rt <= max_rt),]
+  }
+  accuracy_df_2 = minimum_rt_ci(accuracy_df_1, show_progress, CI) # calculate the CI
+  
+ 
+  output_list = consecutive_rt(accuracy_df_2, prob_upper, prob_lower, minimum_consecutive) # check if prob_upper and prob_lower are in the CI and return the minimum rt where participants perform above chance level
+  if(return_accuracy_df == T){
+    return(output_list)
+  } else {
+    return(output_list[[2]])
+  }
+}
+```
+
+
+```{r}
+library(ggplot2)
+library(patchwork)
+
+cum_mean_accuracy_plot_with_derivative <- function(min_rt_df, ci_lower_thredhold = 0.8) {
+  
+  # --- 1. Compute threshold for coloring ---
+  min_rt_df$threshold <- ifelse(
+    min_rt_df$cum_mean_accuracy > ci_lower_thredhold | is.na(min_rt_df$CI_lower),
+    "Above",
+    "Below"
+  )
+  
+  # --- 2. Prepare threshold line ---
+  df_line <- data.frame(
+    x = c(0, max(min_rt_df$rt)),
+    y = c(ci_lower_thredhold, ci_lower_thredhold)
+  )
+  
+  # --- 3. Compute derivative using smooth.spline() ---
+  fit <- smooth.spline(min_rt_df$rt, min_rt_df$cum_mean_accuracy, spar = 0.7)
+  deriv_pred <- predict(fit, min_rt_df$rt, deriv = 1)
+  dy_dx <- deriv_pred$y
+  
+  # --- 4. Find last negative derivative ---
+  neg_indices <- which(dy_dx < 0)
+  if (length(neg_indices) > 0) {
+    last_neg_index <- tail(neg_indices, 1)
+    x_last_neg <- min_rt_df$rt[last_neg_index]
+    y_last_neg <- min_rt_df$cum_mean_accuracy[last_neg_index]
+    dy_last_neg <- dy_dx[last_neg_index]
+    legend_text <- sprintf("\n \n Last negative derivative at x = %.1f", x_last_neg)
+  } else {
+    x_last_neg <- NA
+    y_last_neg <- NA
+    dy_last_neg <- NA
+    legend_text <- NULL
+  }
+  
+  min_rt_df$threshold <- ifelse(
+    min_rt_df$rt > x_last_neg | is.na(min_rt_df$rt),
+    "After",
+    "Before"
+  )
+  
+  # --- 5. Top plot: cumulative mean accuracy ---
+  p1 <- ggplot() +
+    geom_line(data = min_rt_df, aes(x = rt, y = cum_mean_accuracy, color = threshold), size = 1) +
+    scale_color_manual(values = c("After" = "blue", "Before" = "red")) +
+    # geom_line(data = df_line, aes(x = x, y = y), linetype = "dashed") +
+    ylim(0, 1) +
+    theme_minimal() +
+    theme(legend.position = "bottom") +
+    xlab("Time (ms)") +
+    ylab("Cumulative mean accuracy") +
+    ggtitle("Cumulative Mean Accuracy")
+  
+  if (!is.na(x_last_neg)) {
+    p1 <- p1 +
+      geom_vline(xintercept = x_last_neg, color = "red", linetype = "dotted", size = 1) +
+      geom_point(aes(x = x_last_neg, y = y_last_neg), color = "red", size = 3) +
+      annotate("text", x = x_last_neg, y = y_last_neg + 0.05, label = legend_text, color = "red", hjust = 0)
+  }
+  
+  # --- 6. Bottom plot: derivative ---
+  deriv_df <- data.frame(rt = min_rt_df$rt, dy_dx = dy_dx)
+  
+  p2 <- ggplot(deriv_df, aes(x = rt, y = dy_dx)) +
+    geom_line(color = "blue", size = 1) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "gray") +
+    theme_minimal() +
+    xlab("Time (ms)") +
+    ylab("Derivative (dy/dx)") +
+    ggtitle("Derivative of Cumulative Mean Accuracy")
+  
+  if (!is.na(x_last_neg)) {
+    p2 <- p2 +
+      geom_vline(xintercept = x_last_neg, color = "red", linetype = "dotted", size = 1) +
+      geom_point(aes(x = x_last_neg, y = dy_last_neg), color = "red", size = 3)
+  }
+  
+  # --- 7. Combine top and bottom plots ---
+  combined_plot <- p1 / p2  # patchwork: top / bottom
+  return(combined_plot)
+}
+
+
+whole_set = rbind(
+  df_short_word_out,
+  #df_short_pseudoword, 
+  df_long_word_out
+  #df_long_pseudoword
+)
+
+minimum_rt_whole_set = minimum_above_chance_rt(whole_set, rt = "target.RT", acc = "target.ACC", prob_lower = .8, minimum_consecutive = 50, return_accuracy_df = T, max_rt = 600, CI = .95)
+
+
+
+# Example usage:
+cum_mean_plot = cum_mean_accuracy_plot_with_derivative(minimum_rt_whole_set[[1]])
+cum_mean_plot
+ggsave(cum_mean_plot, file = paste0(dir, "cum_mean_accuracy_plot.png"))
+
+
+```
+
+# change lowest value per dataset outliers
+```{r}
+min_rt = 287
+max_rt = quantile(whole_set$target.RT, .99)
+
+ind_limit_sw = which(
+  df_short_word_out$target.RT >= min_rt &
+                       df_short_word_out$target.RT <= max_rt &
+                       df_short_word_out$target.ACC == 1)
+
+# ind_limit_spw = which(
+#   df_short_pseudoword_out$target.RT >= min_rt &
+#                        df_short_pseudoword_out$target.RT <= max_rt &
+#                        df_short_pseudoword_out$target.ACC == 1)
+
+ind_limit_lw = which(
+  df_long_word_out$target.RT >= min_rt &
+                       df_long_word_out$target.RT <= max_rt &                       df_long_word_out$target.ACC == 1)
+
+# ind_limit_lpw = which(
+#   df_long_pseudoword_out$target.RT >= min_rt &
+#                        df_long_pseudoword_out$target.RT <= max_rt &                        df_long_pseudoword_out$target.ACC == 1)
+
+df_short_word_d_out = df_short_word_out[ind_limit_sw,]
+# df_short_pseudoword_d_out = df_short_pseudoword_out[ind_limit_spw,]
+df_long_word_d_out = df_long_word_out[ind_limit_lw,]
+# df_long_pseudoword_d_out = df_long_pseudoword_out[ind_limit_lpw,]
+```
+
+# check how many words
+```{r}
+count_prime_target <- function(dat){
+  dat$prime_target_pair = paste0(dat$prime, "-", dat$target)
+  dat = dat %>%
+    group_by(prime_target_pair) %>%
+    dplyr::summarize(
+      n = length(prime_target_pair)
+    )
+  dat$prime = unlist(lapply(strsplit(dat$prime_target_pair, "-"), FUN = function(x){x[[1]]}))
+  dat$target = unlist(lapply(strsplit(dat$prime_target_pair, "-"), FUN = function(x){x[[2]]}))
+  dat$prime_length = nchar(dat$prime)
+  dat$target_length = nchar(dat$target)
+  
+  return(dat)
+}
+
+count_pt_sw = count_prime_target(df_short_word_d_out)
+words_above_10n_sw = count_pt_sw$prime_target_pair[which(count_pt_sw$n >= 10)]
+df_short_word_d_out$prime_target = paste0(df_short_word_d_out$prime, "-", df_short_word_d_out$target)
+df_short_word_d_out = df_short_word_d_out[which(df_short_word_d_out$prime_target %in% words_above_10n_sw),]
+
+count_pt_lw = count_prime_target(df_long_word_d_out)
+words_above_10n_lw = count_pt_lw$prime_target_pair[which(count_pt_lw$n >= 10)]
+df_long_word_d_out$prime_target = paste0(df_long_word_d_out$prime, "-", df_long_word_d_out$target)
+df_long_word_d_out = df_long_word_d_out[which(df_long_word_d_out$prime_target %in% words_above_10n_lw),]
+```
+
+# create mean av ped set
+```{r}
+create_mean_ped_df <- function(df, step_size = 10, minus_cuts = NULL){
+  df_mean = df %>%
+    group_by(target, prime) %>%
+    dplyr::summarize(
+      mean_rt = mean(target.RT),
+      n = length(target.RT)
+    )
+
+  df_mean = left_join(
+    df_mean,
+    df[,c(var_names_colinear, "target", "prime")],
+    by = c("target", "prime")
+  )
+  
+  # df_osc_snd
+
+  df_mean = distinct(df_mean[,c("mean_rt", "target", "prime", var_names_colinear)])
+  # df_mean = left_join(
+  #   df_mean,
+  #   df_osc_snd,
+  #   by = "target"
+  # )
+  cuts = seq(min(df_mean$mean_rt), max(df_mean$mean_rt), step_size)
+  if(0 %in% cuts){
+    cuts = cuts[-1]
+  }
+  if(!is.null(minus_cuts)){
+    cuts = cuts[-minus_cuts]
+  }
+  df_mean$status = 1
+
+  ped_av = df_mean %>%
+    as_ped(Surv(mean_rt, status) ~.,
+         cut = cuts,
+         id = "id")
+  return(ped_av)
+}
+```
+
+# create ped av sets
+```{r}
+
+ped_av_sw = create_mean_ped_df(df_short_word_d_out, 10)
+ped_av_lw = create_mean_ped_df(df_long_word_d_out, 10)
+
+t_sw = as.data.frame(table(ped_av_sw$tend))
+intervals_to_remove = t_sw$Var1[which(t_sw$Freq > 100)]
+ped_av_sw = ped_av_sw[which(ped_av_sw$tend %in% intervals_to_remove),]
+
+t_lw = as.data.frame(table(ped_av_lw$tend))
+intervals_to_remove = t_lw$Var1[which(t_lw$Freq > 100)]
+ped_av_lw = ped_av_lw[which(ped_av_lw$tend %in% intervals_to_remove),]
+
+lw_interval_max = max(as.numeric(as.character(t_lw$Var1)))
+sw_interval_max = max(as.numeric(as.character(t_sw$Var1)))
+
+
+t_sw = as.data.frame(table(ped_av_sw$tend))
+t_lw = as.data.frame(table(ped_av_lw$tend))
+
+
+save(ped_av_sw, file = paste0(dir, "ped_av_sw.RData"))
+save(ped_av_lw, file = paste0(dir, "ped_av_lw.RData"))
+```
+
+# df av datasets
+```{r}
+create_av_set <- function(df, max_mean_rt){
+  df_mean = df %>%
+    group_by(target, prime) %>%
+    dplyr::summarize(
+      mean_rt = mean(target.RT),
+      n = length(target.RT)
+    )
+
+  df_mean = left_join(
+    df_mean,
+    df[,c(var_names_colinear, "target", "prime")],
+    by = c("target", "prime")
+  )
+  
+  # df_osc_snd
+
+  df_mean = distinct(df_mean[,c("mean_rt", "target", "prime", var_names_colinear)])
+  return(df_mean[which(df_mean$mean_rt <= max_mean_rt),])
+}
+
+
+df_av_short = create_av_set(df_short_word_d_out, sw_interval_max)
+df_av_long = create_av_set(df_long_word_d_out, lw_interval_max)
+
+
+save(df_av_short, file = paste0(dir, "df_av_short.RData"))
+save(df_av_long, file = paste0(dir, "df_av_long.RData"))
+```
+
+# RT plots 
+```{r}
+getwd()
+# Load necessary library
+
+df_av_short$set = "SoA: 200 (ms)"
+# # df_shor_pseudoword_d$set = "SoA: 200ms and Lexicality: Nonword"
+df_av_long$set = "SoA: 1200 (ms)"
+# # df_long_pseudoword_d$set = "SoA: 1200ms and Lexicality: Nonword"
+
+# Generate some example data
+# data = df_short_word
+dat_full = rbind(df_av_long,
+                 # df_short_pseudoword_d,
+                 # df_long_pseudoword_d,
+                 df_av_short)
+
+cols <- c("#F76D5E", "#72D8FF")
+dat_full$set = as.factor(dat_full$set)
+# dat_full = distinct(dat_full[c("prime-target", "mean_rt"),])
+# Create a nice-looking histogram
+ggplot(dat_full, aes(x = mean_rt, fill = set, col = set)) +
+    geom_density(alpha = 0.1) + 
+  # scale_fill_manual(values = cols) + 
+
+  #geom_density(alpha = 0.25, fill = 4) +  # Overlay density plot
+  labs(
+    #title = "Histogram of Mean Response time per dataset",
+       x = "Mean Response Time (ms)",
+       y = "Density") +
+  theme_minimal(base_size = 10, base_family = "sans") +
+  theme(panel.grid.major = element_blank(),
+        panel.grid.minor = element_blank(),
+        plot.title = element_text(hjust = 0.5, face = "bold"))
+
+ggsave("Density_of_rt_per_dataset.png", height = 3, width = 6, units = "in")
+set_names = as.character(unique(dat_full$set))
+i = 1
+set_name = set_names[i]
+
+```
+
+# descriptive statistics
+```{r}
+# Select only the variables of intrest.
+df_sum_sw = df_av_short[,var_names_colinear]
+df_sum_lw = df_av_long[,var_names_colinear]
+
+summary_statistics <- function(df_sum){
+  # Setup matrix to save the summary data.
+  setup_sum_matrix = matrix(NA, 6, length(var_names_colinear))
+  
+  # Change the row and col names.
+  row.names(setup_sum_matrix) = c("Min.", "1st Qu.", "Median",  "Mean", "3rd Qu.", "Max.")
+  colnames(setup_sum_matrix) = var_names_colinear
+  
+  # Calculate all the summary statistics.
+  setup_sum_matrix[1,] = apply(df_sum, 2, min) # minimum
+  setup_sum_matrix[2,] = apply(df_sum, 2, function(x){quantile(x, 0.25)}) # 1st quantile
+  setup_sum_matrix[3,] = apply(df_sum, 2, median) # median
+  setup_sum_matrix[4,] = apply(df_sum, 2, mean) # mean
+  setup_sum_matrix[5,] = apply(df_sum, 2, function(x){quantile(x, 0.75)}) # 3rd quantile
+  setup_sum_matrix[6,] = apply(df_sum, 2, min) # max
+  # round
+  setup_sum_matrix = round(setup_sum_matrix,2)
+  
+  return(setup_sum_matrix)
+}
+
+var_names_paper = c(
+  #"target.RT",
+  "Target Length",
+  "Prime Length",
+  "Log Frequency Target",
+  "Log Frequency Prime",
+  "nLD Prime-Target",
+  # "Log nOLD20 Target",
+  # "Log OLD20 Prime",
+  
+  "Prime-Target Semantic Similarity",
+  # "SND",
+  "MBF Target"
+  # "MBF Prime",
+  # "Log OSC"
+)
+
+sum_stats_sw = summary_statistics(df_sum_sw)
+sum_stats_lw = summary_statistics(df_sum_lw)
+
+# change the colnames to paper appropriate.
+colnames(sum_stats_sw) = var_names_paper
+colnames(sum_stats_lw) = var_names_paper
+
+sum_stats_sw
+sum_stats_lw
+```
+# - check collinearity
+```{r}
+#setwd("Plots/")
+
+
+var_names_paper = c(
+  #"target.RT",
+  "Target Length",
+  "Prime Length",
+  "Log Frequency Target",
+  "Log Frequency Prime",
+  # "Log OLD20 Target",
+  # "Log OLD20 Prime",
+  "NLD Prime-Target",
+  "Prime-Target Semantic Similarity",
+  # "SND",
+  "MBF Target"
+  # "MBF Prime",
+  # "Log OSC"
+)
+
+colnames(dat_full)[which(colnames(dat_full) %in% var_names_colinear)] = var_names_paper
+
+
+
+
+corr <- round(cor(dat_full[,var_names_paper], use = "pairwise.complete.obs"), 2)
+
+# ggcorrplot(corr, hc.order = TRUE, type = "lower",
+#    lab = TRUE) + ggtitle("all")
+
+
+# isis = c(50, 1050)
+# lexicality = c("nonword", "word")
+sets = unique(dat_full$set)
+set_file_names = c("corr_1200", "corr_200")
+for(i in 1:2){
+  # soa = isis[i]
+  set = sets[i]
+
+  corr <- round(cor(dat_full[which(dat_full$set == set),var_names_paper], use = "pairwise.complete.obs"), 1)
+    
+  corr_plot = ggcorrplot(corr, hc.order = F, type = "full",
+   lab = TRUE) + ggtitle(paste0(set))
+  ggsave(corr_plot, filename = paste0(dir, set_file_names[i], ".png"))
+}
+```
+
+# save df outliers
+```{r}
+setwd(dir)
+save(df_short_word_d_out, file = 'df_short_word_d_out.RData')
+# save(df_short_pseudoword_d_out, file = 'df_short_pseudoword_d_out.RData')
+save(df_long_word_d_out, file = 'df_long_word_d_out.RData')
+# save(df_long_pseudoword_d_out, file = 'df_long_pseudoword_d_out.RData')
+```
+
+# relevant vars
+```{r}
+relevant_vars = c(
+  "mean_rt",
+  #"target.RT",
+                       "target_length",
+                       "prime_length",
+                       "log_freq_t",
+                       "log_freq_p",
+                       # "log_old20_t",
+                       # "log_old20_p",
+                       "lev_dist_t_p",
+                       "pt_sem_sim",
+                       # "SND",
+                       "mean_bigram_freq_t"
+                      # "mean_bigram_freq_p",
+                       # "log_OSC"
+  )
+
+```
+
+# pca
+```{r}
+ncomp = length(relevant_vars)
+
+pca_rotated_sw <- psych::principal(df_av_short[,relevant_vars], rotate="varimax", nfactors=ncomp, scores=TRUE)
+pca_rotated_lw <- psych::principal(df_av_long[,relevant_vars], rotate="varimax", nfactors=ncomp, scores=TRUE)
+
+```
+
+# PCA correlation matrix
+```{r}
+var_names_df = cbind(var_names_colinear, var_names_paper)
+pca_row_names = rownames(pca_rotated_sw$loadings)
+#pca_col_names = colnames(pca_rotated_lw$loadings)[1:6]
+
+for(i in 1:length(pca_row_names)){
+  # smooth to formal name
+  for(j in 1:nrow(var_names_df)){
+    pca_row_names[i] = gsub(var_names_df[j,1], var_names_df[j,2], pca_row_names[i])
+  }
+}
+pca_row_names[1] = "Mean RT"
+#colnames(pca_rotated_sw$loadings) = conc_col_names
+rownames(pca_rotated_sw$loadings) = pca_row_names
+
+#colnames(pca_rotated_lw$loadings) = conc_col_names
+rownames(pca_rotated_lw$loadings) = pca_row_names
+
+
+ggcorrplot(pca_rotated_sw$loadings[1:7,], hc.order = F, type = "full",
+           lab = TRUE, lab_size = 3) + ggtitle("SoA: 200ms") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.text.y = element_text(size = 8)
+  ) +
+  labs(x = NULL, y = NULL)   # 👈 removes "VAR1" and "VAR2" labels
+
+
+ggsave(filename = paste0(dir, "PCA_matrix_short_words", ".jpeg"), width = 10, height = 8, dpi = 300)
+
+
+ggcorrplot(pca_rotated_lw$loadings[1:7,], hc.order = F, type = "full",
+   lab = TRUE) + ggtitle("SoA: 1200ms") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(size = 8, angle = 45, hjust = 1),
+    axis.text.y = element_text(size = 8)
+  ) +
+  labs(x = NULL, y = NULL)   # 👈 removes "VAR1" and "VAR2" labelsme = paste0("Plots/concurvity_matrix_long_words", ".jpeg"), width = 10, height = 8, dpi = 300)
+ggsave(filename = paste0(dir, "PCA_matrix_long_words", ".jpeg"), width = 10, height = 8, dpi = 300)
+```
+
+# result to df pca
+```{r}
+pca_results = pca_rotated_sw
+pca_result_to_df = function(pca_results){
+  structure = pca_results$Structure[,]
+  pca_col_names = row.names(structure)[apply(structure, 2, FUN = which.max)]
+  pca_df = pca_results$scores
+  colnames(pca_df) = pca_col_names
+  return(pca_df)
+}
+
+df_pca_sw = cbind(df_av_short[,c(1,2,3)], pca_result_to_df(pca_rotated_sw))
+df_pca_lw = cbind(df_av_long[,c(1,2,3)], pca_result_to_df(pca_rotated_lw))
+
+colnames(df_pca_sw)[-c(1,2,3)] = paste0("PCA_", colnames(df_pca_sw)[-c(1,2,3)])
+colnames(df_pca_lw)[-c(1,2,3)] = paste0("PCA_", colnames(df_pca_lw)[-c(1,2,3)])
+
+colnames(df_pca_sw)[which(colnames(df_pca_sw) == "mean_rt...1")] = "mean_rt"
+colnames(df_pca_sw)[which(colnames(df_pca_sw) == "PCA_mean_rt...8")] = "PCA_mean_rt"
+
+colnames(df_pca_lw)[which(colnames(df_pca_lw) == "mean_rt...1")] = "mean_rt"
+colnames(df_pca_lw)[which(colnames(df_pca_lw) == "PCA_mean_rt...5")] = "PCA_mean_rt"
+
+df_short_word_pca = left_join(
+  df_av_short,
+  df_pca_sw,
+  by = c("target", "prime", "mean_rt")
+)
+
+
+df_long_word_pca = left_join(
+  df_av_long,
+  df_pca_lw,
+  by = c("target", "prime", "mean_rt")
+)
+```
+
+# ped data pca
+```{r}
+create_mean_ped_df_pca <- function(df_mean, step_size = 10, minus_cuts = NULL){
+  
+  cuts = seq(min(df_mean$mean_rt), max(df_mean$mean_rt), step_size)
+  if(0 %in% cuts){
+    cuts = cuts[-1]
+  }
+  if(!is.null(minus_cuts)){
+    cuts = cuts[-minus_cuts]
+  }
+  df_mean$status = 1
+
+  ped_av = df_mean %>%
+    as_ped(Surv(mean_rt, status) ~.,
+         cut = cuts,
+         id = "id")
+  return(ped_av)
+}
+
+ped_av_sw_pca = create_mean_ped_df_pca(df_short_word_pca, 10)
+ped_av_lw_pca = create_mean_ped_df_pca(df_long_word_pca, 10)
+
+t_sw = as.data.frame(table(ped_av_sw_pca$tend))
+intervals_to_remove = t_sw$Var1[which(t_sw$Freq > 100)]
+ped_av_sw_pca = ped_av_sw_pca[which(ped_av_sw_pca$tend %in% intervals_to_remove),]
+
+t_lw = as.data.frame(table(ped_av_lw_pca$tend))
+intervals_to_remove = t_lw$Var1[which(t_lw$Freq > 100)]
+ped_av_lw_pca = ped_av_lw_pca[which(ped_av_lw_pca$tend %in% intervals_to_remove),]
+
+
+save(ped_av_sw_pca, file = paste0(dir, "ped_av_short_pca.RData"))
+save(ped_av_lw_pca, file = paste0(dir, "ped_av_long_pca.RData"))
+``` 
+
+
+
+
